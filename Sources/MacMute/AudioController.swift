@@ -44,6 +44,11 @@ final class AudioController: AudioBackend {
     /// was the user is for whoever can ask Teams to find out.
     var onReopenedWhileMuted: (() -> Void)?
 
+    /// Asked before the mute goes back on a microphone in use that lost it. Returning true
+    /// takes the decision over and leaves the device open meanwhile, and `decided` must
+    /// then be called, shortly: it puts the mute back unless the app has gone live.
+    var onReopening: ((_ decided: @escaping () -> Void) -> Bool)?
+
     /// Fires when a microphone something is listening through reads muted while the app
     /// says live: muted from inside Teams, which writes that into the device too, or
     /// left muted by something else on the device a call has just started using.
@@ -76,6 +81,9 @@ final class AudioController: AudioBackend {
     private var volumeGuards: [AudioDeviceID: (block: AudioObjectPropertyListenerBlock,
                                                address: AudioObjectPropertyAddress)] = [:]
     private var muteListeners: [AudioDeviceID: AudioObjectPropertyListenerBlock] = [:]
+    /// Microphones left open for a moment while Teams is asked who opened them.
+    private var undecided: Set<UInt32> = []
+    private var micSwitch = MicSwitch()
 
     init() {
         refreshCache()
@@ -115,6 +123,18 @@ final class AudioController: AudioBackend {
     /// Bluetooth headset answers slowly, and this is read several times per redraw.
     /// The listeners below already tell us exactly when it changes.
     private(set) var isInputActive = false
+
+    /// True while the call is moving from one microphone to another.
+    var isSwitchingMicrophone: Bool {
+        micSwitch.isSwitching(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func callBegan() {
+        micSwitch.begin(capturing: capturingDevices, at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func callEnded() { micSwitch.end() }
+
     private var capturingDevices: Set<UInt32> = []
 
     private func refreshInputActivity() {
@@ -126,6 +146,8 @@ final class AudioController: AudioBackend {
         if !started.isEmpty || !stopped.isEmpty {
             let (on, off, now) = (names(started), names(stopped), names(capturingDevices))
             Log.write("capture: started \(on) stopped \(off) now \(now), app muted=\(engine.isMuted)")
+            micSwitch.changed(started: started, stopped: stopped,
+                              at: ProcessInfo.processInfo.systemUptime)
         }
         if !started.isEmpty {
             // What each device actually holds at the moment a call opens it is the one
@@ -511,24 +533,41 @@ final class AudioController: AudioBackend {
                 let mute = self.mute(of: device)
                 let value: String = mute.map { String($0) } ?? "nil"
                 Log.write("mute property: \(name) -> \(value) (app muted=\(self.engine.isMuted))")
-                let inUse = self.capturingDevices.contains(device)
-                switch self.engine.reassertMute(device, now: ProcessInfo.processInfo.systemUptime) {
-                case .notNeeded:
-                    // None of our own writes mutes a device in use while the app says
-                    // live — an unmute opens it, and isMuted is already true by the time
-                    // a mute's notification lands here — so this came from outside.
-                    if inUse, mute == true, !self.engine.isMuted { self.onSilencedWhileLive?() }
-                case .remuted, .fellBackToVolume:
-                    self.logSnapshot("after putting back the mute on \(name)", after: 0.3)
-                    if inUse { self.onReopenedWhileMuted?() }
-                case .failed:
-                    self.logSnapshot("mute lost on \(name)")
-                    self.onMuteLost?()
+                // Already being asked about, and settled when the answer is in.
+                guard !self.undecided.contains(device) else { return }
+                if self.capturingDevices.contains(device), mute == false, self.engine.isMuted,
+                   let ask = self.onReopening {
+                    self.undecided.insert(device)
+                    let asked = ask { [weak self] in
+                        guard let self, self.undecided.remove(device) != nil else { return }
+                        self.putBackMute(on: device)
+                    }
+                    if asked { return }
+                    self.undecided.remove(device)
                 }
+                self.putBackMute(on: device)
             }
             if AudioObjectAddPropertyListenerBlock(device, &address, DispatchQueue.main, block) == noErr {
                 muteListeners[device] = block
             }
+        }
+    }
+
+    private func putBackMute(on device: UInt32) {
+        let name = cache[device]?.name ?? "#\(device)"
+        let inUse = capturingDevices.contains(device)
+        switch engine.reassertMute(device, now: ProcessInfo.processInfo.systemUptime) {
+        case .notNeeded:
+            // None of our own writes mutes a device in use while the app says live — an
+            // unmute opens it, and isMuted is already true by the time a mute's
+            // notification lands here — so this came from outside.
+            if inUse, !engine.isMuted, mute(of: device) == true { onSilencedWhileLive?() }
+        case .remuted, .fellBackToVolume:
+            logSnapshot("after putting back the mute on \(name)", after: 0.3)
+            if inUse { onReopenedWhileMuted?() }
+        case .failed:
+            logSnapshot("mute lost on \(name)")
+            onMuteLost?()
         }
     }
 

@@ -229,8 +229,10 @@ call, it gives Teams half a second to follow by itself and only presses if it di
 A driver resetting, a headset switching Bluetooth profile or another app can clear a
 device's mute — and so does Teams, which writes its own mute into the device, so
 unmuting inside Teams clears MacMute's. MacMute mutes the device again at once, then asks
-Teams. If Teams shows you live, that was you unmuting in Teams, and the microphone
-follows. If Teams shows you muted, the mute stays. If MacMute cannot see Teams at all,
+Teams. If it happens mid-call within a second of you clicking or typing, it asks first
+and mutes after, a quarter of a second later at most: some microphones take Teams' own
+mute along with theirs, and muting first would undo the unmute you just made. If Teams
+shows you live, that was you unmuting in Teams, and the microphone follows. If Teams shows you muted, the mute stays. If MacMute cannot see Teams at all,
 the mute stays and you hear the mute tone, so you know you are still not being heard.
 If the mute keeps coming off, it holds the device at zero volume instead. If neither
 works, it plays the error tone and shows a warning, so the icon never claims a mute

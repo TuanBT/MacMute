@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audio.onCaptureStarted = { [weak self] in self?.captureStarted() }
         // The only moment the icon cannot be trusted, so it is the moment to be loud.
         audio.onMuteLost = { [weak self] in self?.warnMuteLost() }
+        audio.onReopening = { [weak self] decided in self?.askBeforeMutingAgain(decided) ?? false }
         audio.onReopenedWhileMuted = { [weak self] in self?.reopenedWhileMuted() }
         audio.onSilencedWhileLive = { [weak self] in self?.silencedWhileLive() }
         teamsAX.onChange = { [weak self] teamsMuted, serial, first in
@@ -245,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !inCall else { return }
         inCall = true
         callBegan = ProcessInfo.processInfo.systemUptime
+        audio.callBegan()
         teamsAX.startWatching()
     }
 
@@ -290,6 +292,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if audible && teamsMuted { feedback.play(.mute) }
         render()
         audio.logSnapshot("after following Teams", after: 0.5)
+    }
+
+    /// A microphone in use just lost the mute we put on it, and is open. When that may be
+    /// the user unmuting inside Teams, Teams is asked before the mute goes back, because
+    /// a Teams that matches its mute to the device's would be muted by it and answer
+    /// "muted" to the question. `ReopenedMic` says when that is worth a moment of an open
+    /// microphone; every other time the answer here is false and the mute goes back now.
+    ///
+    /// The deadline runs here, not with Teams: a Teams slow to answer must not be what
+    /// decides how long the microphone stays open.
+    private func askBeforeMutingAgain(_ decided: @escaping () -> Void) -> Bool {
+        let sinceInput = [CGEventType.leftMouseDown, .keyDown].map {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
+        }.min() ?? .infinity
+        let callAge = ProcessInfo.processInfo.systemUptime - callBegan
+        let ask = inCall && !hold.isHolding && TeamsAccessibility.isTrusted
+            && ReopenedMic.mayBeTheUser(sinceInput: sinceInput, callAge: callAge,
+                                        isSwitching: audio.isSwitchingMicrophone)
+        let input = String(format: "%.2f", sinceInput)
+        Log.write("reopened while muted: last click or key \(input) s ago, "
+                  + (ask ? "asking Teams first" : "muting again at once"))
+        guard ask else { return false }
+
+        let serial = teamsSerial
+        var answered = false
+        let answer: (Bool) -> Void = { [weak self] live in
+            guard !answered else { return }
+            answered = true
+            if let self, live, serial == self.teamsSerial, self.audio.isMuted,
+               !self.audio.isSwitchingMicrophone {
+                self.follow(false, "unmuted inside Teams")
+            }
+            decided()
+        }
+        teamsAX.lookForLive(within: ReopenedMic.window, answer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + ReopenedMic.window) { answer(false) }
+        return true
     }
 
     /// A microphone in use lost the mute we put on it, and the mute is already back on.
@@ -394,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, token == self.releaseToken, !self.audio.isInputActive else { return }
             if self.inCall {
                 self.inCall = false
+                self.audio.callEnded()
                 self.teamsAX.stopWatching()
             }
             guard let previous = self.borrowedFrom else { return }

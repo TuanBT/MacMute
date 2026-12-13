@@ -135,7 +135,34 @@ final class TeamsAccessibility {
         queue.async { [weak self] in self?.attemptCheck(delays[...], completion) }
     }
 
+    /// Reads the button over and over for a moment, and says whether it came to show
+    /// live. For a microphone that is open while this is being asked, so it says no the
+    /// instant there is nothing to wait for: no button, or a press of ours under way,
+    /// which is then what moved the device. The completion runs on the main queue.
+    func lookForLive(within window: TimeInterval, _ completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lookForLive(until: self.now + window, completion)
+        }
+    }
+
     // MARK: - Work, entirely off the main thread
+
+    private func lookForLive(until deadline: TimeInterval, _ completion: @escaping (Bool) -> Void) {
+        func answer(_ live: Bool) { DispatchQueue.main.async { completion(live) } }
+        guard sync.request == nil, sync.wait(at: now) == 0,
+              let (_, label) = currentButton(scanGap: 0) else { return answer(false) }
+        if !label.contains("unmute") {
+            // Kept as the latest reading, so the watch does not report it twice.
+            _ = sync.read(false, at: now)
+            Log.write("teams: asked, shows \"\(label)\"")
+            return answer(true)
+        }
+        guard now < deadline else { return answer(false) }
+        queue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            self?.lookForLive(until: deadline, completion)
+        }
+    }
 
     /// Moves Teams toward the standing request, or leaves the request standing for the
     /// watch to deliver once the button can be found.
